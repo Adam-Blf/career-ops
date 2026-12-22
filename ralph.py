@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(r"C:/Users/adamb/Documents/Projets/community/career-ops")
@@ -111,6 +112,41 @@ def run(cmd: list[str], timeout: int = 600, cwd: Path = ROOT) -> int:
         return -2
 
 
+def pending_urls() -> list[str]:
+    """Return URLs of unchecked entries (`- [ ] url | ...`) in data/pipeline.md."""
+    pipeline = ROOT / "data" / "pipeline.md"
+    if not pipeline.exists():
+        return []
+    urls = []
+    for line in pipeline.read_text(encoding="utf-8").splitlines():
+        if line.startswith("- [ ] "):
+            url = line[6:].split("|", 1)[0].strip()
+            if url.startswith("http"):
+                urls.append(url)
+    return urls
+
+
+def last_scan_offline() -> bool:
+    """True when the last scan-runs.tsv row found nothing and every target errored.
+
+    scan.mjs exits 0 even when the network is down (each portal logs
+    "fetch failed"), so the return code cannot tell an empty market from an
+    offline run. Columns: 2=companies, 4=found, 14=errors.
+    """
+    runs = ROOT / "data" / "scan-runs.tsv"
+    if not runs.exists():
+        return False
+    rows = [r for r in runs.read_text(encoding="utf-8").splitlines() if r.strip()]
+    if len(rows) < 2:
+        return False
+    cols = rows[-1].split("	")
+    try:
+        companies, found, errors = int(cols[2]), int(cols[4]), int(cols[14])
+    except (IndexError, ValueError):
+        return False
+    return found == 0 and companies > 0 and errors >= companies
+
+
 def main() -> None:
     log("=" * 60)
     log(f"Ralph loop start - cwd={ROOT}")
@@ -122,10 +158,28 @@ def main() -> None:
     # 1. Scan portals
     rc = run(["node", "scan.mjs"], timeout=300)
     log(f"scan.mjs rc={rc}")
+    for attempt in (1, 2):
+        if not last_scan_offline():
+            break
+        log(f"scan offline (0 found, all targets errored) - retry {attempt}/2 in 120s")
+        time.sleep(120)
+        rc = run(["node", "scan.mjs"], timeout=300)
+        log(f"scan.mjs retry rc={rc}")
+    else:
+        if last_scan_offline():
+            log("scan still offline after 2 retries - pipeline not refreshed")
 
-    # 2. Liveness check
-    rc = run(["node", "check-liveness.mjs"], timeout=600)
-    log(f"check-liveness.mjs rc={rc}")
+    # 2. Liveness check - check-liveness.mjs needs explicit URLs, so feed it
+    # the pending pipeline entries and skip when there are none.
+    pending = pending_urls()
+    if pending:
+        urls_file = ROOT / "data" / "ralph-liveness-urls.txt"
+        urls_file.write_text("\n".join(pending) + "\n", encoding="utf-8")
+        rc = run(["node", "check-liveness.mjs", "--file", str(urls_file)], timeout=600)
+        urls_file.unlink(missing_ok=True)
+        log(f"check-liveness.mjs rc={rc}")
+    else:
+        log("check-liveness.mjs skipped - no pending URL in data/pipeline.md")
 
     # 3. Claude headless pipeline (filter + eval + generate)
     rc = run(
